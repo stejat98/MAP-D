@@ -33,7 +33,8 @@ fmt_n <- function(x) format(x, big.mark = ",")
 dt <- function(d, page = 10, ...) datatable(d, rownames = FALSE, filter = "top",
   extensions = "Buttons",
   options = list(pageLength = page, scrollX = TRUE, dom = "Bfrtip",
-                 buttons = c("copy", "csv")), ...)
+                 buttons = list(list(extend = "csv", text = "Download CSV",
+                                     className = "mapd-dl"))), ...)
 round_df <- function(d, digits = 3) d %>% mutate(across(where(is.double), ~ signif(.x, digits)))
 
 guide_box <- function(...) div(class = "guide-box", div(...))
@@ -60,6 +61,11 @@ theme <- bs_theme(
     .hero p{opacity:.92;margin:.6rem 0 0 0;max-width:980px;}
     .card{border:none;box-shadow:0 2px 14px rgba(20,40,70,.08);border-radius:14px;}
     .section-note{color:#5a6b7b;font-size:.9rem;}
+    .dt-buttons{margin-bottom:8px;}
+    .dt-buttons .btn.mapd-dl, .dt-buttons .mapd-dl{background:#fff !important;
+      color:#0072B2 !important;border:1px solid #b9d3ea !important;border-radius:6px !important;
+      font-size:.82rem;padding:3px 12px;box-shadow:none !important;}
+    .dt-buttons .mapd-dl:hover{background:#eef4fb !important;}
   ")
 
 # =============================================================================
@@ -253,7 +259,11 @@ ui <- page_navbar(
       sidebar = sidebar(width = 280,
         selectizeInput("pe_gene", "Protein (gene symbol)", choices = NULL),
         uiOutput("pe_name")),
-      card(card_header("Atlas estimates"), plotlyOutput("pe_atlas", height = "auto")),
+      card(card_header("Atlas estimates"),
+           card_body(plotlyOutput("pe_atlas", height = "auto"),
+                     p(class = "section-note",
+                       "Points show the estimate with 95% confidence interval. Filled points ",
+                       "pass Bonferroni (p < 1.9×10", tags$sup("-6"), "); open points fall below it."))),
       layout_column_wrap(width = 1/2,
         card(card_header("Incident CAD (C1 to C4)"), plotlyOutput("pe_cad", height = "auto")),
         card(card_header("Mendelian randomization and colocalization"), DTOutput("pe_mr"))),

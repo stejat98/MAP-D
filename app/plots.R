@@ -32,7 +32,9 @@ empty_plot <- function(msg = "No data for this selection") {
 }
 as_plotly <- function(p, height = NULL, tooltip = "text") {
   ggplotly(p, tooltip = tooltip, height = height) %>%
-    layout(legend = list(orientation = "h", y = -0.2)) %>%
+    layout(legend = list(orientation = "h", x = 0, y = 1.02, yanchor = "bottom",
+                         title = list(text = "")),
+           margin = list(t = 60)) %>%
     config(displaylogo = FALSE,
            modeBarButtonsToRemove = c("lasso2d", "select2d", "autoScale2d"))
 }
@@ -208,9 +210,8 @@ plot_cad_models <- function(cad_gene) {
   p <- ggplot(d, aes(HR, model, text = text)) +
     geom_vline(xintercept = 1, colour = "grey60") +
     geom_errorbarh(aes(xmin = HR_lo, xmax = HR_hi), height = 0.2, colour = "#12263a") +
-    geom_point(aes(colour = Sig %in% TRUE), size = 3) +
-    scale_colour_manual(values = c(`TRUE` = "#D55E00", `FALSE` = "#8C96A3"),
-                        labels = c(`TRUE` = "FDR < 0.05", `FALSE` = "FDR ≥ 0.05")) +
+    geom_point(aes(colour = ifelse(Sig %in% TRUE, "FDR < 0.05", "FDR ≥ 0.05")), size = 3) +
+    scale_colour_manual(values = c("FDR < 0.05" = "#D55E00", "FDR ≥ 0.05" = "#8C96A3")) +
     scale_x_log10() + labs(x = "Hazard ratio per SD (log scale)", y = NULL) + theme_mapd()
   as_plotly(p, height = 300)
 }
@@ -228,11 +229,12 @@ plot_protein_atlas <- function(atlas_gene) {
     geom_vline(xintercept = 0, colour = "grey70") +
     geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.25) +
     geom_point(aes(shape = Bonferroni), size = 3) +
-    scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), guide = "none") +
+    scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1)) +
     scale_colour_manual(values = GROUP_COL) +
     facet_wrap(~Hallmark, nrow = 1, scales = "free_x") +
-    labs(x = "beta per pooled SD of hallmark (filled: Bonferroni)", y = NULL) + theme_mapd()
-  as_plotly(p, height = 320)
+    labs(x = "Protein difference per pooled SD of hallmark", y = NULL) + theme_mapd() +
+    theme(legend.position = "none", panel.spacing.x = unit(1.5, "lines"))
+  as_plotly(p, height = 300) %>% layout(showlegend = FALSE, margin = list(t = 40, b = 60))
 }
 
 # =============================================================================
