@@ -1,53 +1,52 @@
-# MAP-D — Metabolic Atlas of the Proteome in Diabetes
+# MAP-D: Metabolic Atlas of the Proteome in Diabetes
 
-Interactive companion to the Nature Metabolism manuscript
-*"Assessing Type 2 Diabetes and GLP-1 agonist response trajectories with a proteomic
-atlas of disease progression"* (Tangirala, Isaac, … Tierney & Patel).
+Interactive companion to *"A proteomic atlas links cardiometabolic hallmarks across
+glycemic groups to genetic evidence and semaglutide response"* (Tangirala, Isaac,
+Gehad, ... Tierney & Patel).
 
-The app guides a reader through the paper's triangulation narrative (Fig 1 → 5):
-observational atlas → semaglutide trials → **bidirectional MR genetics** →
-evidence funnel → incident CAD → drug targeting, plus a per-protein evidence explorer.
+Live app: https://chiragjp-mapd.share.connect.posit.cloud/
+
+Sections follow the manuscript: atlas (per pooled SD, heterogeneity, profile
+correlations) -> semaglutide trials (STEP 1 and STEP 2, designated contrasts) ->
+genetic evidence (MR in both directions, HbA1c instrument sets, colocalization) ->
+evidence tiers -> incident CAD (Cox models C1 to C4) -> DrugBank -> protein explorer.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `build_data.R` | Converts `SUPP_TABLE_1_05_20_2026.xlsx` (single source of truth) → `data/mapd.rds`. Asserts the manuscript's headline numbers. |
-| `data/mapd.rds` | Pre-built data bundle the app reads (only ~0.9 MB). |
-| `plots.R` | All figure builders (pure functions; render without the Shiny runtime). |
-| `app.R` | The Shiny app (bslib navbar, 9 sections). |
-| `deploy.R` | Deploys the 3 runtime files to shinyapps.io. |
-| `app.R.backup` | The previous (7-phenotype) app, preserved. |
+| `Data_S1.xlsx` | Data S1 of the revised manuscript, the single source of truth. |
+| `build_data.R` | Converts `Data_S1.xlsx` to `data/mapd.rds` and checks headline numbers against the manuscript. |
+| `data/mapd.rds` | Pre-built data bundle the app reads. |
+| `plots.R` | Figure builders (plotly). |
+| `app.R` | The Shiny app (bslib navbar). |
+| `manifest.json` | Package and file manifest for Posit Connect Cloud. |
+| `SUPP_TABLE_1_05_20_2026.xlsx` | Workbook used by the submission version (git tag `app-submission-v1`). |
 
-## Rebuild the data (only if the workbook changes)
+## Rebuild the data
 
 ```r
 Rscript build_data.R      # writes data/mapd.rds, prints sanity checks
 ```
 
+After any change to `app.R`, `plots.R` or `data/mapd.rds`, update the file
+checksums in `manifest.json` (for example with `rsconnect::writeManifest()`).
+
 ## Run locally
 
 ```r
-Rscript -e "shiny::runApp('.', port=7654, launch.browser=TRUE)"
+Rscript -e "shiny::runApp('.', port = 7654, launch.browser = TRUE)"
 ```
 
-Then open http://127.0.0.1:7654 . Packages: shiny, bslib, plotly, DT, dplyr,
-tidyr, stringr, ggplot2.
+Packages: shiny, bslib, plotly, DT, dplyr, tidyr, stringr, ggplot2 (plus readxl
+for `build_data.R`).
 
-## Deploy (public app)
+## Deploy
 
-```r
-Rscript deploy.R          # -> https://btierneyshiny.shinyapps.io/mapd-visualizer/
+Pushing to `main` republishes the app on Posit Connect Cloud.
+
+## Revert to the submission version
+
+```bash
+git checkout app-submission-v1 -- app/
 ```
-
-Only `app.R`, `plots.R`, and `data/mapd.rds` are bundled — the large `data_packet/`
-and the raw workbook are **not** uploaded.
-
-## Data provenance
-
-Every figure is computed from the manuscript supplementary workbook
-(`SUPP_TABLE_1_05_20_2026.xlsx`): integrated forward/reverse observational +
-Mendelian-randomization evidence, STEP 1/2 semaglutide effects, incident-CAD
-associations, DrugBank matches, GTEx tissue enrichment, and LDSC genetic
-correlations. Scope is the manuscript's three cardiometabolic hallmarks — BMI,
-HbA1c, TG/HDL — across normoglycemia, prediabetes, and incident T2D.

@@ -1,11 +1,18 @@
 # =============================================================================
-# build_data.R  ---  MAP-D Shiny app data builder
+# build_data.R  ---  MAP-D Shiny app data builder (revision, December 2026)
 #
-# Converts SUPP_TABLE_1_05_20_2026.xlsx (the manuscript supplementary workbook,
-# the single source of truth) into a single fast-loading named list:  data/mapd.rds
+# Reads Data_S1.xlsx (the revised manuscript supplementary workbook, the single
+# source of truth) and writes one fast-loading named list: data/mapd.rds
 #
 # Run once at build time:   Rscript build_data.R
-# The app (app.R) only ever reads data/mapd.rds -- it never touches the xlsx.
+# The app (app.R) reads only data/mapd.rds.
+#
+# Each Data S1 sheet holds one or more tables. Every table starts with a
+# "Source: ..." row, then a header row, then data; tables are separated by a
+# blank row. read_block(sheet, k) returns the k-th table of a sheet.
+#
+# The submission version of this app (SUPP_TABLE_1_05_20_2026.xlsx) is kept at
+# git tag app-submission-v1.
 # =============================================================================
 
 suppressPackageStartupMessages({
@@ -13,288 +20,245 @@ suppressPackageStartupMessages({
   library(dplyr)
   library(tidyr)
   library(stringr)
-  library(purrr)
 })
 
-XLSX <- "SUPP_TABLE_1_05_20_2026.xlsx"
+XLSX <- "Data_S1.xlsx"
 OUT  <- "data/mapd.rds"
 if (!dir.exists("data")) dir.create("data")
-
 message("Reading workbook: ", XLSX)
 
-# ---- canonical hallmark naming ---------------------------------------------
-# Master sheet uses "TG/HDL-C Ratio"; STEP / GTEx use "TRIG_HDL_RATIO".
-# We canonicalise everything to: BMI, HbA1c, TG/HDL
-canon_hallmark <- function(x) {
-  x <- as.character(x)
-  dplyr::case_when(
-    x %in% c("TG/HDL-C Ratio", "TRIG_HDL_RATIO", "TG/HDL ratio", "TG_HDL_ratio") ~ "TG/HDL",
-    TRUE ~ x
-  )
+# ---- block reader -----------------------------------------------------------
+sheet_cache <- list()
+raw_sheet <- function(sheet) {
+  if (is.null(sheet_cache[[sheet]]))
+    sheet_cache[[sheet]] <<- suppressMessages(
+      read_excel(XLSX, sheet = sheet, col_names = FALSE, col_types = "text"))
+  sheet_cache[[sheet]]
 }
+read_block <- function(sheet, k = 1) {
+  d <- raw_sheet(sheet)
+  src <- which(grepl("^Source:", d[[1]]))
+  stopifnot(length(src) >= k)
+  hdr <- src[k] + 1
+  end <- if (k < length(src)) src[k + 1] - 1 else nrow(d)
+  body <- d[(hdr + 1):end, , drop = FALSE]
+  keep <- !apply(body, 1, function(r) all(is.na(r)))
+  body <- body[keep, , drop = FALSE]
+  nm <- as.character(unlist(d[hdr, ]))
+  cols <- which(!is.na(nm) & nm != "")
+  body <- body[, cols, drop = FALSE]
+  names(body) <- nm[cols]
+  # convert columns that are entirely numeric text
+  body[] <- lapply(body, function(x) {
+    y <- suppressWarnings(as.numeric(x))
+    if (all(is.na(x) | !is.na(y))) y else x
+  })
+  as_tibble(body)
+}
+as_lgl <- function(x) toupper(as.character(x)) %in% c("TRUE", "YES")
+
+# ---- naming -----------------------------------------------------------------
 HALLMARKS <- c("BMI", "HbA1c", "TG/HDL")
-STAGES    <- c("Normoglycemic", "Prediabetes", "T2D")
-
-# split "GENE;Full protein name" into gene + description
-split_gene <- function(x) sub(";.*$", "", x)
-split_desc <- function(x) ifelse(grepl(";", x), sub("^[^;]*;", "", x), x)
-
-# =============================================================================
-# 1. MASTER integrated evidence  (Fwd_Rev_Integrated_Evidence)
-#    2923 proteins x 3 hallmarks = 8769 rows. Drives triangulation, MR, cards.
-# =============================================================================
-master <- read_excel(XLSX, sheet = "Fwd_Rev_Integrated_Evidence") %>%
-  # some numeric cells are stored as text -> force numeric on all measure columns
-  mutate(across(c(Fwd_Obs_Beta, Fwd_Obs_SE, Fwd_Obs_P, Rev_Obs_Beta, Rev_Obs_SE,
-                  Rev_Obs_P, Fwd_MR_Beta, Fwd_MR_SE, Fwd_MR_P, Rev_MR_Beta, Rev_MR_SE,
-                  Rev_MR_P, Estimate_STEP1, Pval_STEP1, Estimate_STEP2, Pval_STEP2,
-                  STEP_Mean, Coloc_PP_H4),
-                ~ suppressWarnings(as.numeric(.)))) %>%
-  mutate(
-    Hallmark   = canon_hallmark(Phenotype),
-    Fwd_MR_Sig = as.logical(Fwd_MR_Sig),
-    Rev_MR_Sig = as.logical(Rev_MR_Sig),
-    # STEP effect used for the trial comparison at the protein level.
-    # STEP1 = non-T2D trial (BMI-aligned), STEP2 = T2D trial (HbA1c-aligned).
-    # UKB direction here = reverse observational beta (hallmark -> protein).
-    UKB_dir  = sign(Rev_Obs_Beta),
-    # Quadrant vs STEP mean (used on the MR / integrated views)
-    STEP_dir = sign(STEP_Mean)
-  )
-
-# reversion / persistence quadrant, per Fig 4 legend, given a UKB beta & STEP beta
-quadrant_label <- function(ukb, step) {
-  dplyr::case_when(
-    is.na(ukb) | is.na(step)      ~ NA_character_,
-    ukb > 0 & step < 0 ~ "Reversion (UKB+ / GLP1RA−)",
-    ukb < 0 & step > 0 ~ "Reversion (UKB− / GLP1RA+)",
-    ukb > 0 & step > 0 ~ "Persistent (UKB+ / GLP1RA+)",
-    ukb < 0 & step < 0 ~ "Persistent (UKB− / GLP1RA−)",
-    TRUE ~ NA_character_
-  )
-}
-quadrant_class <- function(ukb, step) {
-  dplyr::case_when(
-    is.na(ukb) | is.na(step)             ~ NA_character_,
-    sign(ukb) != sign(step)              ~ "Reversion",
-    TRUE                                 ~ "Persistent"
-  )
-}
-
-# ---- protein full-name -> gene-symbol bridge --------------------------------
-# STEP1_2_VALIDATION stores full protein names (no gene symbol). The GTEx and CAD
-# sheets carry both, so we build a name->gene map to key STEP rows by gene symbol
-# (needed to join MR / master evidence and to power the Protein Explorer).
-gtex_map <- read_excel(XLSX, sheet = "MAP-D_GTEX") %>%
-  transmute(name = UKB_Protein, Gene = Gene) %>% distinct()
-cad_map <- read_excel(XLSX, sheet = "INCIDENT CAD REGRESSION OUTPUT") %>%
-  transmute(name = split_desc(Protein), Gene = split_gene(Protein)) %>% distinct()
-name2gene <- bind_rows(gtex_map, cad_map) %>%
-  filter(!is.na(name), !is.na(Gene)) %>%
-  distinct(name, .keep_all = TRUE)
-map_gene <- function(nm) name2gene$Gene[match(nm, name2gene$name)]
+GROUPS    <- c("Normoglycemia", "Prediabetes", "Later T2D")
+canon_hallmark <- function(x) dplyr::case_when(
+  x %in% c("TRIG_HDL_RATIO", "TG/HDL-C Ratio", "TG/HDL ratio", "TG_HDL") ~ "TG/HDL",
+  TRUE ~ as.character(x))
+canon_group <- function(x) factor(dplyr::recode(as.character(x),
+  Normo = "Normoglycemia", PD = "Prediabetes", T2D = "Later T2D"), levels = GROUPS)
+BONF_ATLAS <- 0.05 / 26307   # 2,923 proteins x 3 hallmarks x 3 groups
 
 # =============================================================================
-# 2. STAGE-STRATIFIED validation  (STEP1_2_VALIDATION)
-#    UKB reverse-obs beta per protein x hallmark x glycemic stage vs STEP betas.
+# 1. Atlas: H-P estimates per pooled SD (S5) and heterogeneity (S7)
 # =============================================================================
-step_stage <- read_excel(XLSX, sheet = "STEP1_2_VALIDATION") %>%
-  mutate(across(c(Estimate_UKB, Significance_UKB, Estimate_STEP1, Significance_STEP1,
-                  Estimate_STEP2, Significance_STEP2),
-                ~ suppressWarnings(as.numeric(.)))) %>%
-  mutate(Hallmark = canon_hallmark(Phenotype)) %>%
-  filter(Hallmark %in% HALLMARKS) %>%
-  mutate(
-    Subgroup = factor(Subgroup, levels = STAGES),
-    Gene     = map_gene(Protein_UKB),
-    # pick the stage-appropriate trial: non-T2D stages -> STEP1, T2D -> STEP2
-    STEP_used   = ifelse(Subgroup == "T2D", "STEP2", "STEP1"),
-    STEP_beta   = ifelse(Subgroup == "T2D", Estimate_STEP2, Estimate_STEP1),
-    STEP_pval   = ifelse(Subgroup == "T2D", Significance_STEP2, Significance_STEP1),
-    Quadrant       = quadrant_label(Estimate_UKB, STEP_beta),
-    Quadrant_class = quadrant_class(Estimate_UKB, STEP_beta)
-  )
+atlas <- read_block("S5_atlas_pooled_SD") %>%
+  transmute(Protein, Gene = gene, Hallmark = canon_hallmark(Phenotype),
+            Group = canon_group(Stratum), beta = estimate, se = std.error,
+            p = p.value, n, Bonferroni = !is.na(p.value) & p.value < BONF_ATLAS)
+
+het <- read_block("S7_heterogeneity") %>%
+  transmute(Protein, Gene = gene, Hallmark = canon_hallmark(Phenotype),
+            Q, Q_p, Q_FDR, I2, tau2, pattern)
+het_summary <- read_block("S8_heterogeneity_summary", 1) %>%
+  mutate(Hallmark = canon_hallmark(Phenotype))
+het_pattern <- read_block("S8_heterogeneity_summary", 2) %>%
+  mutate(Hallmark = canon_hallmark(Phenotype))
+
+# between-group profile correlations, corrected for estimation noise (S11, block 2)
+profile_corr <- read_block("S11_profile_correlations", 2) %>%
+  mutate(across(c(h1, h2), canon_hallmark),
+         g1 = canon_group(g1), g2 = canon_group(g2))
+# within-group cross-hallmark Pearson correlations (pooled-SD scale)
+within_corr <- read_block("S11_profile_correlations", 1) %>%
+  filter(method == "pearson", grepl("pooled", label)) %>%
+  separate(V1, c("g1", "h1"), sep = "_", extra = "merge") %>%
+  separate(V2, c("g2", "h2"), sep = "_", extra = "merge") %>%
+  filter(g1 == g2) %>%
+  transmute(Group = canon_group(g1), h1 = canon_hallmark(h1),
+            h2 = canon_hallmark(h2), r = N)
 
 # =============================================================================
-# 3. Evidence funnel  (Evidence_Funnel_Table)  -- long tidy form for plotting
+# 2. UK Biobank vs STEP (S18), funnel / evidence tiers (S19), adjusted (S20)
 # =============================================================================
-funnel_raw <- read_excel(XLSX, sheet = "Evidence_Funnel_Table")
-funnel <- funnel_raw %>%
-  pivot_longer(-Funnel_stage, names_to = "col", values_to = "value") %>%
-  separate(col, into = c("Hallmark", "Subgroup"), sep = " \\| ") %>%
-  mutate(
-    Hallmark = canon_hallmark(Hallmark),
-    Subgroup = factor(Subgroup, levels = STAGES),
-    stage_num = as.integer(str_extract(Funnel_stage, "^[0-9]+")),
-    stage_lab = str_trim(str_remove(Funnel_stage, "^[0-9]+\\.\\s*")),
-    # numeric count = leading integer of the (possibly annotated) value
-    n = suppressWarnings(as.numeric(str_extract(as.character(value), "^[0-9]+")))
-  ) %>%
-  arrange(Hallmark, Subgroup, stage_num)
+step <- read_block("S18_UKB_vs_STEP") %>%
+  transmute(Hallmark = canon_hallmark(Phenotype), Group = canon_group(Stratum),
+            trial, estimand, Gene = code, Protein, ukb_beta = estimate, ukb_p = p.value,
+            ukb_sig = as_lgl(ukb_sig), step_beta, step_se, step_p, step_fdr,
+            trial_nominal = as_lgl(trial_nominal), trial_fdr = as_lgl(trial_fdr),
+            direction, mr_beta, mr_p, mr_fdr, mr_tested = as_lgl(mr_tested),
+            mr_nominal_concordant = as_lgl(mr_nominal_concordant),
+            mr_fdr_concordant = as_lgl(mr_fdr_concordant), mr_version) %>%
+  filter(mr_version == "ldclump_r2_0.001")
 
-# short human labels for the 5 funnel stages
-funnel_stage_short <- c(
-  "1" = "UKB observational (Bonferroni)",
-  "2" = "+ STEP trial (P < 0.05)",
-  "3" = "+ reverse MR (IVW P < 0.05)",
-  "4" = "+ MR concordant",
-  "5" = "CAD DrugBank hits"
-)
-funnel$stage_short <- funnel_stage_short[as.character(funnel$stage_num)]
+funnel <- read_block("S19_funnel") %>%
+  mutate(Hallmark = canon_hallmark(Phenotype), Group = canon_group(Stratum))
 
-# =============================================================================
-# 4. Incident CAD  (INCIDENT CAD REGRESSION OUTPUT)
-# =============================================================================
-cad <- read_excel(XLSX, sheet = "INCIDENT CAD REGRESSION OUTPUT") %>%
-  mutate(across(c(estimate, std.error, statistic, p.value, FDR),
-                ~ suppressWarnings(as.numeric(.)))) %>%
-  mutate(
-    Gene   = split_gene(Protein),
-    Desc   = split_desc(Protein),
-    OR     = exp(estimate),
-    OR_lo  = exp(estimate - 1.96 * std.error),
-    OR_hi  = exp(estimate + 1.96 * std.error),
-    neglog10FDR = -log10(FDR),
-    Sig    = FDR < 0.05,
-    Direction = ifelse(estimate > 0, "Higher risk (OR>1)", "Lower risk (OR<1)")
-  ) %>%
-  arrange(FDR)
+step_adj <- read_block("S20_STEP_weight_adjusted", 1) %>%
+  transmute(Hallmark = canon_hallmark(Phenotype), Group = canon_group(Stratum), trial,
+            Gene = code, step_beta_overall, step_beta_adjusted = step_beta_weight_blocked,
+            step_p_overall, step_p_adjusted = step_p_weight_blocked)
+
+platform <- read_block("S21_platform_agreement", 1) %>%
+  mutate(Hallmark = canon_hallmark(Phenotype), Group = canon_group(Stratum))
+
+# designated contrasts in the manuscript (Methods)
+DESIGNATED <- tibble::tribble(
+  ~Hallmark, ~Group,          ~trial,
+  "BMI",     "Normoglycemia", "STEP1",
+  "BMI",     "Prediabetes",   "STEP1",
+  "HbA1c",   "Later T2D",     "STEP2",
+  "TG/HDL",  "Normoglycemia", "STEP1",
+  "TG/HDL",  "Normoglycemia", "STEP2") %>%
+  mutate(Group = factor(Group, levels = GROUPS))
 
 # =============================================================================
-# 5. DrugBank hits  (DRUGBANK_HITS)
+# 3. Mendelian randomization (S22-S28)
 # =============================================================================
-drugbank <- read_excel(XLSX, sheet = "DRUGBANK_HITS") %>%
-  mutate(across(c(estimate, std.error, p.value, FDR, OR),
-                ~ suppressWarnings(as.numeric(.)))) %>%
-  mutate(
-    OR = ifelse(!is.na(OR), OR, exp(estimate)),
-    Direction = ifelse(estimate > 0, "Higher risk (OR>1)", "Lower risk (OR<1)")
-  )
+mr_denoms <- read_block("S22_MR_denominators")
+mr_ph <- read_block("S23_MR_forward", 1) %>%           # protein -> hallmark
+  transmute(Gene = Protein, Hallmark = canon_hallmark(Phenotype), instrument,
+            F = min_F, beta = Beta, se = SE, p = P, FDR,
+            Bonferroni = as_lgl(Bonferroni),
+            steiger_ok = as_lgl(steiger_correct_direction))
+mr_hp <- read_block("S24_MR_reverse") %>%              # hallmark -> protein
+  transmute(Gene = Protein, Hallmark = canon_hallmark(set), n_instruments = n_harmonized,
+            beta = IVW_Beta, se = IVW_SE, p = IVW_P, FDR,
+            Bonferroni = as_lgl(Bonferroni), egger_int_p = Egger_Intercept_P,
+            wm_beta = WM_Beta, wm_p = WM_P, steiger_ok = as_lgl(steiger_correct_direction))
+hba1c_sets <- read_block("S26_HbA1c_instruments", 2)
+hba1c_mr   <- read_block("S26_HbA1c_instruments", 3) %>%
+  transmute(Gene = Protein, set, n_instruments = n_harmonized, beta = IVW_Beta,
+            se = IVW_SE, p = IVW_P, FDR = IVW_FDR, Bonferroni = as_lgl(IVW_Bonf))
+coloc <- bind_rows(read_block("S27_colocalization", 1), read_block("S27_colocalization", 2)) %>%
+  transmute(Gene = Protein, Hallmark = canon_hallmark(Phenotype), nsnps,
+            PP.H3, PP.H4, top_snp_H4, coloc_call) %>%
+  distinct(Gene, Hallmark, .keep_all = TRUE)
+architecture <- read_block("S28_architecture", 1) %>%
+  mutate(Hallmark = canon_hallmark(Phenotype))
 
 # =============================================================================
-# 6. GTEx tissue enrichment  (MAP-D_GTEX)
+# 4. Incident CAD (S29-S31) and DrugBank (S32)
 # =============================================================================
-gtex <- read_excel(XLSX, sheet = "MAP-D_GTEX") %>%
-  mutate(Hallmark = canon_hallmark(Phenotype)) %>%
-  filter(Hallmark %in% HALLMARKS) %>%
-  mutate(Subgroup = factor(Subgroup, levels = STAGES))
+cad_all <- read_block("S29_CAD_models") %>%
+  transmute(Protein = Exposure, Gene = gene, model, n, events,
+            logHR = logHR_or_logOR, se, p, FDR, HR = ratio)
+CAD_MODELS <- c("C1", "C2", "C3", "C4")
+cad <- cad_all %>% filter(model %in% CAD_MODELS) %>%
+  mutate(HR_lo = exp(logHR - 1.96 * se), HR_hi = exp(logHR + 1.96 * se),
+         Sig = FDR < 0.05)
+cad_direction <- read_block("S30_CAD_direction") %>%
+  mutate(Hallmark = canon_hallmark(Phenotype), Group = canon_group(Stratum))
+cad_c3c4 <- read_block("S31_CAD_C3_vs_C4", 1) %>%
+  transmute(Protein = Exposure, Gene = code, HR_C3 = exp(logHR_or_logOR_C3),
+            HR_C4 = exp(logHR_or_logOR_C4), FDR_C3, FDR_C4, attenuation_pct, c4_class)
+
+drug_summary <- read_block("S32_DrugBank", 1)
+drugbank <- read_block("S32_DrugBank", 2) %>%
+  transmute(Gene = code, model, HR, FDR, needed, DrugBank = primary_id, Drug = drug,
+            known_action, action = act)
 
 # =============================================================================
-# 7. LDSC genetic correlations  (LDSC_genetic_corrs)
+# 5. GTEx tissue enrichment (S34) and protein names (S17)
 # =============================================================================
-ldsc <- read_excel(XLSX, sheet = "LDSC_genetic_corrs")
+gtex <- read_block("S34_GTEx") %>%
+  transmute(set, organ, n_set, overlap, fold, p, FDR, genes)
+gtex_gene <- gtex %>% filter(FDR < 0.05) %>%
+  separate_rows(genes, sep = ";") %>% distinct(Gene = genes, organ)
+names_map <- read_block("S17_Olink_SomaScan_map") %>%
+  transmute(Gene = UKB_GeneSymbol, Name = UKB_ProteinName) %>% distinct(Gene, .keep_all = TRUE)
+sample_flow <- read_block("S1_sample_flow")
 
 # =============================================================================
-# 8. Analysis-layer model specs  (Analysis_Layer_Model_Specs)
+# Summaries and metadata
 # =============================================================================
-specs <- read_excel(XLSX, sheet = "Analysis_Layer_Model_Specs")
-names(specs) <- str_trim(names(specs))
-
-# =============================================================================
-# Derived summaries
-# =============================================================================
-# Causal-class counts per hallmark (BMI reverse-dominant, HbA1c forward, TG/HDL mixed)
-causal_summary <- master %>%
-  count(Hallmark, Causal_Class) %>%
-  pivot_wider(names_from = Causal_Class, values_from = n, values_fill = 0)
-
-mr_summary <- master %>%
-  group_by(Hallmark) %>%
-  summarise(
-    Forward_MR_sig = sum(Fwd_MR_Sig, na.rm = TRUE),
-    Reverse_MR_sig = sum(Rev_MR_Sig, na.rm = TRUE),
-    Bidirectional  = sum(Fwd_MR_Sig & Rev_MR_Sig, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-# Phenotypic hallmark correlation of reverse-obs betas, per stage (Fig 3A analogue)
-hallmark_corr <- step_stage %>%
-  select(Protein_UKB, Hallmark, Subgroup, Estimate_UKB) %>%
-  distinct(Protein_UKB, Hallmark, Subgroup, .keep_all = TRUE) %>%
-  group_split(Subgroup) %>%
-  map(function(d) {
-    stage <- as.character(d$Subgroup[1])
-    w <- d %>% select(Protein_UKB, Hallmark, Estimate_UKB) %>%
-      pivot_wider(names_from = Hallmark, values_from = Estimate_UKB)
-    hcols <- intersect(HALLMARKS, names(w))
-    m <- suppressWarnings(cor(w[hcols], use = "pairwise.complete.obs"))
-    as.data.frame(as.table(m)) %>%
-      setNames(c("Hallmark_A", "Hallmark_B", "r")) %>%
-      mutate(Subgroup = stage)
-  }) %>%
-  bind_rows()
-
-# Proteome-wide cross-hallmark correlation of hallmark->protein (reverse-obs) betas,
-# across all 2,923 proteins (master sheet). Headline for the Atlas architecture view.
-hallmark_corr_all <- {
-  w <- master %>%
-    select(Gene, Hallmark, Rev_Obs_Beta) %>%
-    pivot_wider(names_from = Hallmark, values_from = Rev_Obs_Beta)
-  hcols <- intersect(HALLMARKS, names(w))
-  m <- suppressWarnings(cor(w[hcols], use = "pairwise.complete.obs"))
-  as.data.frame(as.table(m)) %>%
-    setNames(c("Hallmark_A", "Hallmark_B", "r"))
-}
-
-# Protein <-> gene search index (union across every layer)
-search_index <- sort(unique(c(master$Gene, step_stage$Gene, cad$Gene)))
+search_index <- sort(unique(atlas$Gene))
+cad_tested <- n_distinct(cad$Protein[cad$model == "C3"])
+n_c3 <- sum(cad$Sig[cad$model == "C3"], na.rm = TRUE)
+n_c4 <- sum(cad$Sig[cad$model == "C4"], na.rm = TRUE)
+c3_ids <- cad$Protein[cad$model == "C3" & cad$Sig %in% TRUE]
+c4_ids <- cad$Protein[cad$model == "C4" & cad$Sig %in% TRUE]
+n_both <- length(intersect(c3_ids, c4_ids))
 
 meta <- list(
-  n_proteins   = dplyr::n_distinct(master$Gene),
-  n_hallmarks  = length(HALLMARKS),
-  n_stages     = length(STAGES),
-  hallmarks    = HALLMARKS,
-  stages       = STAGES,
-  n_cad_tested = nrow(cad),
-  n_cad_sig    = sum(cad$Sig, na.rm = TRUE),
-  n_drug_pairs = nrow(drugbank),
-  n_drugs      = dplyr::n_distinct(drugbank$drug_name),
-  n_drug_prot  = dplyr::n_distinct(drugbank$gene_symbol),
-  built_on     = "2026-06-30",
-  source_file  = XLSX
+  title       = "Metabolic Atlas of the Proteome in Diabetes",
+  n_proteins  = n_distinct(atlas$Gene),
+  n_participants = 44304,
+  hallmarks   = HALLMARKS,
+  groups      = GROUPS,
+  bonf_atlas  = BONF_ATLAS,
+  cad_models  = CAD_MODELS,
+  n_cad_tested = cad_tested,
+  n_cad_c3    = n_c3,
+  n_cad_c3_c4 = n_both,
+  built_on    = format(Sys.Date()),
+  source_file = XLSX
 )
 
-mapd <- list(
-  master        = master,
-  step_stage    = step_stage,
-  funnel        = funnel,
-  cad           = cad,
-  drugbank      = drugbank,
-  gtex          = gtex,
-  ldsc          = ldsc,
-  specs         = specs,
-  causal_summary = causal_summary,
-  mr_summary    = mr_summary,
-  hallmark_corr = hallmark_corr,
-  hallmark_corr_all = hallmark_corr_all,
-  search_index  = search_index,
-  meta          = meta
-)
+mapd <- list(atlas = atlas, het = het, het_summary = het_summary,
+  het_pattern = het_pattern, profile_corr = profile_corr, within_corr = within_corr,
+  step = step, step_adj = step_adj, funnel = funnel, platform = platform,
+  designated = DESIGNATED, mr_denoms = mr_denoms, mr_ph = mr_ph, mr_hp = mr_hp,
+  hba1c_sets = hba1c_sets, hba1c_mr = hba1c_mr, coloc = coloc,
+  architecture = architecture, cad = cad, cad_direction = cad_direction,
+  cad_c3c4 = cad_c3c4, drug_summary = drug_summary, drugbank = drugbank,
+  gtex = gtex, gtex_gene = gtex_gene, names_map = names_map,
+  sample_flow = sample_flow, search_index = search_index, meta = meta)
 
-saveRDS(mapd, OUT)
-message("Wrote ", OUT, " (", round(file.size(OUT)/1e6, 2), " MB)")
+saveRDS(mapd, OUT, compress = "xz")
+message("Wrote ", OUT, " (", round(file.size(OUT) / 1e6, 2), " MB)")
 
 # =============================================================================
-# Sanity checks -- assert the data reproduces the manuscript's headline numbers
+# Sanity checks against the revised manuscript
 # =============================================================================
 message("\n---- SANITY CHECKS ----")
-message("Proteins: ", meta$n_proteins, " (expect 2923)")
-stopifnot(meta$n_proteins == 2923)
-
-chk <- function(hallmark, fwd, rev) {
-  row <- mr_summary[mr_summary$Hallmark == hallmark, ]
-  message(sprintf("%-8s  forward-MR=%d (expect %d)  reverse-MR=%d (expect %d)",
-                  hallmark, row$Forward_MR_sig, fwd, row$Reverse_MR_sig, rev))
-  stopifnot(row$Forward_MR_sig == fwd, row$Reverse_MR_sig == rev)
+chk <- function(label, got, want) {
+  message(sprintf("%-55s %s (expect %s)", label, format(got), format(want)))
+  stopifnot(identical(as.numeric(got), as.numeric(want)))
 }
-chk("BMI",    10, 106)   # adiposity: reverse causation dominates
-chk("HbA1c",  19, 0)     # glycemia: protein-first only
-chk("TG/HDL", 17, 34)    # insulin resistance: bidirectional
-
-message("CAD: ", meta$n_cad_sig, " FDR<0.05 of ", meta$n_cad_tested, " (expect 367 of 1008)")
-stopifnot(meta$n_cad_tested == 1008, meta$n_cad_sig == 367)
-
-message("DrugBank: ", meta$n_drug_pairs, " pairs, ", meta$n_drugs, " drugs, ",
-        meta$n_drug_prot, " proteins")
-
+chk("Proteins in atlas", meta$n_proteins, 2923)
+chk("Bonferroni pairs, normoglycemia", sum(atlas$Bonferroni[atlas$Group == "Normoglycemia"]), 5775)
+chk("Bonferroni pairs, prediabetes", sum(atlas$Bonferroni[atlas$Group == "Prediabetes"]), 3432)
+chk("Bonferroni pairs, later T2D", sum(atlas$Bonferroni[atlas$Group == "Later T2D"]), 1062)
+chk("Atlas rows (2,923 x 3 hallmarks x 3 groups)", nrow(atlas), 26307)
+chk("CAD proteins tested (C3)", cad_tested, 1008)
+chk("CAD FDR < 0.05 under C3", n_c3, 349)
+chk("CAD FDR < 0.05 under C3 and C4", n_both, 81)
+chk("CAD FDR < 0.05 under C1", sum(cad$Sig[cad$model == "C1"], na.rm = TRUE), 482)
+chk("CAD FDR < 0.05 under C2", sum(cad$Sig[cad$model == "C2"], na.rm = TRUE), 427)
+a <- architecture
+chk("P-H MR Bonferroni, BMI", a$protein_to_hallmark[a$Hallmark == "BMI"], 10)
+chk("H-P MR Bonferroni, BMI", a$hallmark_to_protein[a$Hallmark == "BMI"], 184)
+chk("P-H MR Bonferroni, HbA1c", a$protein_to_hallmark[a$Hallmark == "HbA1c"], 19)
+chk("Glycemic-specific HbA1c instruments",
+    hba1c_sets$instruments[hba1c_sets$set == "HbA1c_glycemic"], 53)
+chk("Coloc PP.H4 >= 0.8, HbA1c P-H Bonferroni proteins",
+    nrow(semi_join(coloc %>% filter(Hallmark == "HbA1c", PP.H4 >= 0.8),
+                   mr_ph %>% filter(Hallmark == "HbA1c", Bonferroni), by = c("Gene", "Hallmark"))), 7)
+t2 <- funnel %>% filter(Hallmark == "BMI", Group == "Normoglycemia", trial == "STEP1",
+                        estimand == "overall", mr_version == "ldclump_r2_0.001")
+chk("Table 2, BMI normoglycemia STEP 1: MR tested", t2$mr_tested, 282)
+chk("Table 2, BMI normoglycemia STEP 1: exploratory tier", t2$mr_nominal_concordant, 156)
+chk("Table 2, BMI normoglycemia STEP 1: stronger tier", t2$mr_fdr_concordant_trial_fdr, 148)
+chk("Table 2, BMI normoglycemia STEP 1: opposite (p < 0.05)", t2$opposite_nominal, 473)
+message("\nCAD model values in S29: ", paste(sort(unique(cad_all$model)), collapse = ", "))
+message("S19 mr_version values: ", paste(unique(funnel$mr_version), collapse = ", "))
 message("\nAll sanity checks passed.")

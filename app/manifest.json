@@ -2106,13 +2106,13 @@
   },
   "files": {
     "app.R": {
-      "checksum": "fd7cf6bc7548bf20124d47708fa59740"
+      "checksum": "c4044a6925af42910d5c4dd09f4a4be2"
     },
     "data/mapd.rds": {
-      "checksum": "979ec06fc826c414b4d8d9abbdd13f6d"
+      "checksum": "1358936260351b9642992e248aeb2434"
     },
     "plots.R": {
-      "checksum": "2521f3fb6643e914e25a78ad386a8df0"
+      "checksum": "58494baf7736d655dbf001797055f17f"
     }
   },
   "users": null
